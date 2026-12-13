@@ -1,0 +1,56 @@
+name: Pulizia release (ultime 3)
+
+# Restano solo le ultime 3 versioni di Companion e di onScreen: le altre si cancellano (release e
+# tag). Parte alla fine di ogni release del Companion, oppure a mano. onScreen (app TV) si compila
+# ancora in tabloza.live, che ha una sua copia di questo workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: 'Quali release pulire'
+        type: choice
+        options: [all, companion, onscreen]
+        default: all
+      keep:
+        description: 'Quante versioni tenere per app'
+        default: '3'
+  workflow_call:
+    inputs:
+      app:
+        type: string
+        required: true
+      keep:
+        type: string
+        default: '3'
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup:
+    name: Rimuovi le release vecchie
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cancella le versioni oltre le ultime ${{ inputs.keep }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP: ${{ inputs.app }}
+          KEEP: ${{ inputs.keep }}
+        run: |
+          REPO=$GITHUB_REPOSITORY
+          # published_at, id, tag delle release pubblicate (le bozze non si toccano)
+          gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | [.published_at, (.id | tostring), .tag_name] | @tsv' > all.tsv
+          clean() { # $1 = nome, $2 = regex del tag
+            awk -F'\t' -v re="$2" '$3 ~ re' all.tsv | sort -r > app.tsv
+            echo "$1: $(wc -l < app.tsv) release, ne tengo $KEEP"
+            head -n "$KEEP" app.tsv | cut -f3 | sed 's/^/  tengo /'
+            tail -n +"$((KEEP + 1))" app.tsv | while IFS=$'\t' read -r _ id tag; do
+              echo "  rimuovo $tag"
+              gh api -X DELETE "repos/$REPO/releases/$id"
+              gh api -X DELETE "repos/$REPO/git/refs/tags/$tag" || echo "  (tag $tag già assente)"
+            done
+          }
+          if [ "$APP" = all ] || [ "$APP" = companion ]; then clean Companion '^v[0-9]'; fi
+          if [ "$APP" = all ] || [ "$APP" = onscreen ]; then clean onScreen '^tv-v[0-9]'; fi

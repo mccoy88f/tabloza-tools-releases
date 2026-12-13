@@ -1,0 +1,295 @@
+name: Release Companion Desktop
+
+# Gira in questo repo pubblico (minuti di GitHub Actions gratuiti) ma compila il codice del monorepo
+# privato mccoy88f/tabloza.live, scaricato con il segreto TABLOZA_SOURCE_TOKEN: token fine-grained
+# di sola lettura (Contents: read) solo su tabloza.live.
+#
+# Il codice privato non deve finire nei log, che qui sono pubblici:
+# - parte solo a mano (workflow_dispatch): le pull request da fork non lo lanciano e non vedono i segreti;
+# - checkout con persist-credentials: false, così il token non resta in .git durante l'installazione
+#   delle dipendenze (uno script npm compromesso non lo trova);
+# - le compilazioni passano da `quiet`, che toglie dai log le righe di codice che TypeScript, Vite ed
+#   esbuild stampano con gli errori (restano messaggio, file e riga).
+# Il JavaScript del Companion è comunque leggibile negli installer pubblicati.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tag della release (es. v3.8.1)'
+        required: true
+      source_ref:
+        description: 'Branch, tag o commit di tabloza.live da compilare'
+        required: false
+        default: 'main'
+      release_title:
+        description: 'Titolo (facoltativo)'
+        required: false
+        default: ''
+      release_notes:
+        description: 'Note di rilascio (facoltative)'
+        required: false
+        default: ''
+      draft:
+        description: 'Bozza'
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Prerelease'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_REPO: mccoy88f/tabloza.live
+
+jobs:
+  # La release si crea una volta sola, prima delle build: ogni build ci carica poi il suo
+  # pacchetto direttamente (niente artifact intermedi).
+  prepare:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag_name }}
+          TITLE: ${{ inputs.release_title }}
+        run: |
+          [ -n "$TITLE" ] || TITLE="Tabloza Companion Desktop ${TAG}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
+
+      - name: Controlla l'accesso al codice
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.TABLOZA_SOURCE_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "::error::Manca il segreto TABLOZA_SOURCE_TOKEN"; exit 1; fi
+          gh api "repos/$SOURCE_REPO" --jq .full_name >/dev/null || { echo "::error::TABLOZA_SOURCE_TOKEN non legge $SOURCE_REPO"; exit 1; }
+
+      # Ogni release ha un suo commit (file versions/{app}.txt): il tag punta lì, così l'elenco su
+      # GitHub è in ordine di pubblicazione. Con tutti i tag sullo stesso commit GitHub li ordinava
+      # per nome e onScreen («tv-v…») finiva dopo ogni Companion.
+      - name: Commit di release
+        id: relcommit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          FILE=versions/companion.txt
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG già presente: resta dov'è"; echo "sha=" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          OLD=$(gh api "repos/$GITHUB_REPOSITORY/contents/$FILE" --jq .sha 2>/dev/null || true)
+          CONTENT=$(printf '%s\n' "$TAG" | base64 -w0)
+          ARGS=(-X PUT "repos/$GITHUB_REPOSITORY/contents/$FILE" -f message="companion $TAG" -f content="$CONTENT")
+          [ -n "$OLD" ] && ARGS+=(-f sha="$OLD")
+          SHA=$(gh api "${ARGS[@]}" --jq .commit.sha)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ steps.relcommit.outputs.sha }}
+          name: ${{ steps.meta.outputs.title }}
+          draft: ${{ inputs.draft }}
+          prerelease: ${{ inputs.prerelease }}
+          body: |
+            ${{ inputs.release_notes }}
+
+            ### Tabloza Companion Desktop (${{ steps.meta.outputs.tag }})
+
+            App desktop per l'animatore: catalogo brani sul PC, schermo e pannello evento, server locale e sync col sito.
+            Tutti i pacchetti includono `yt-dlp` e `ffmpeg` preconfigurati.
+
+            #### Download disponibili:
+            - 🪟 **Windows**: `.exe` (Installer NSIS per Windows a 64-bit)
+            - 🍏 **macOS**: `.dmg` (Apple Silicon & Intel)
+            - 🐧 **Linux**: `.AppImage` (eseguibile standalone per Linux a 64-bit)
+
+            #### Sorgenti di FFmpeg (GPL)
+            FFmpeg è incluso senza modifiche come programma separato. I file `ffmpeg-source-*`, `ffmpeg-build-scripts-*` e `FFMPEG-SOURCES-*.txt` di questa release sono i suoi sorgenti corrispondenti, per piattaforma.
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+            build_cmd: npm run build:win
+            artifact_pattern: tools/companion-desktop/dist/*.exe
+          - os: macos-latest
+            platform: mac
+            build_cmd: npm run build:mac
+            artifact_pattern: tools/companion-desktop/dist/*.dmg
+          - os: ubuntu-latest
+            platform: linux
+            build_cmd: npm run build:linux
+            artifact_pattern: tools/companion-desktop/dist/*.AppImage
+
+    steps:
+      - name: Checkout tabloza.live
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.TABLOZA_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      # Filtro dei log: toglie le righe di codice (cornici d'errore di TypeScript «pretty», Vite,
+      # Rollup ed esbuild) e lascia messaggi, file e righe. L'esito resta quello del comando.
+      - name: Filtro dei log
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/quiet" <<'QUIET'
+          #!/usr/bin/env bash
+          # Toglie i colori e poi le righe di codice; l'esito resta quello del comando. Perl perché
+          # c'è uguale sui tre runner (il sed di macOS non ha -u né \x1b).
+          set -o pipefail
+          export NO_COLOR=1 FORCE_COLOR=0
+          "$@" 2>&1 | perl -CSD -ne 'BEGIN { $| = 1 } s/\e\[[0-9;]*[A-Za-z]//g;
+            print unless /^\s*>?\s*\d+\s*[|:\x{2502}\x{254E}]|^\s*[|\x{2502}\x{2575}\x{2577}]\s|^\s*[\^~]+\s*$|^\d+ \S/'
+          QUIET
+          chmod +x "$RUNNER_TEMP/bin/quiet"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfuse2 || sudo apt-get install -y --no-install-recommends libfuse2t64 || true
+
+      - name: Install and build monorepo package dependencies
+        shell: bash
+        run: |
+          PACKAGES=(
+            "packages/tabloza-backend-shared"
+            "packages/tabloza-midi-karaoke-meta"
+            "packages/tabloza-urls"
+            "packages/tabloza-admin-ui"
+            "packages/tabloza-game-ui"
+            "packages/tabloza-game-audio"
+            "packages/tabloza-auth-ui"
+            "packages/tabloza-game-client"
+          )
+          # Workspace pnpm (docs/workspace-pnpm-plan.md): i pacchetti usano «catalog:», che npm non
+          # conosce. Il Companion resta fuori dal workspace e si installa con npm più sotto.
+          npm install -g pnpm@10.30.3
+          FILTERS=()
+          for pkg in "${PACKAGES[@]}"; do
+            if [ -d "$pkg" ] && [ -f "$pkg/package.json" ]; then FILTERS+=(--filter "./$pkg..."); fi
+          done
+          quiet pnpm install --frozen-lockfile "${FILTERS[@]}"
+          for pkg in "${PACKAGES[@]}"; do
+            if [ -d "$pkg" ] && [ -f "$pkg/package.json" ]; then
+              echo "==> Building $pkg..."
+              quiet pnpm --dir "$pkg" run --if-present build || true
+            fi
+          done
+
+      - name: Determine & synchronize companion version
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          echo "Setting companion version to: $VERSION"
+          cd tools/companion-desktop
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
+
+      - name: Install companion dependencies
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
+        shell: bash
+        run: |
+          cd tools/companion-desktop
+          quiet npm ci || quiet npm install
+
+      # Tabloza UnyCast (trasmissione dello Schermo su TV, repo pubblico): modulo nativo compilato
+      # per questa piattaforma in resources/unycast (scripts/build-unycast.mjs).
+      - name: Checkout Tabloza UnyCast
+        uses: actions/checkout@v4
+        with:
+          repository: mccoy88f/Tabloza-UnyCast
+          path: unycast-src
+          persist-credentials: false
+
+      - name: Build UnyCast native module
+        shell: bash
+        run: node tools/companion-desktop/scripts/build-unycast.mjs unycast-src
+
+      # macOS: certificato di firma stabile (facoltativo, segreti MAC_*): i permessi di macOS
+      # (Registrazione schermo, microfono) restano validi dopo gli aggiornamenti. Senza segreti la
+      # build resta con la firma ad-hoc. Vedi tools/companion-desktop/scripts/make-mac-signing-cert.sh.
+      - name: Import macOS signing certificate
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          MAC_SIGN_IDENTITY: ${{ secrets.MAC_SIGN_IDENTITY }}
+        run: |
+          if [ -z "$MAC_CSC_LINK" ] || [ -z "$MAC_SIGN_IDENTITY" ]; then
+            echo "Nessun certificato macOS: firma ad-hoc"; exit 0
+          fi
+          KC="$RUNNER_TEMP/tabloza-signing.keychain-db"
+          KCPASS="$(openssl rand -hex 12)"
+          echo "$MAC_CSC_LINK" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$KCPASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPASS" "$KC"
+          security import "$RUNNER_TEMP/signing.p12" -k "$KC" -P "$MAC_CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPASS" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/signing.p12"
+          echo "MAC_SIGN_IDENTITY=$MAC_SIGN_IDENTITY" >> "$GITHUB_ENV"
+          echo "MAC_SIGN_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+
+      - name: Build desktop application
+        shell: bash
+        run: |
+          cd tools/companion-desktop
+          quiet ${{ matrix.build_cmd }}
+
+      # ffmpeg incluso è GPL: i suoi sorgenti corrispondenti vanno pubblicati con la release
+      # (scripts/ffmpeg-sources.mjs; se non si scaricano la build si ferma).
+      - name: FFmpeg sources (GPL)
+        shell: bash
+        run: |
+          cd tools/companion-desktop
+          node scripts/ffmpeg-sources.mjs --platform=${{ matrix.platform }}
+
+      - name: Upload package to the GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          files: |
+            ${{ matrix.artifact_pattern }}
+            tools/companion-desktop/dist/ffmpeg-sources/*
+          fail_on_unmatched_files: true
+
+  # Restano le ultime 3 versioni di Companion (dopo che tutte le build hanno caricato il pacchetto).
+  cleanup:
+    needs: build
+    if: ${{ !inputs.draft }}
+    uses: ./.github/workflows/releases-cleanup.yml
+    with:
+      app: companion
