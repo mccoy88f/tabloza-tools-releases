@@ -1,0 +1,188 @@
+name: Release Tabloza onScreen (Android)
+
+# Come companion-release.yml: gira in questo repo pubblico (minuti di GitHub Actions gratuiti) ma
+# compila il codice del monorepo privato mccoy88f/tabloza.live, scaricato con TABLOZA_SOURCE_TOKEN
+# (sola lettura). I log qui sono pubblici: checkout con persist-credentials: false e Gradle in
+# modalità silenziosa (gli errori di Kotlin riportano messaggio, file e riga, non il codice).
+#
+# Segreti della firma, gli stessi di sempre (con un'altra chiave le TV rifiutano l'aggiornamento):
+# TV_KEYSTORE_BASE64, TV_KEYSTORE_PASSWORD, TV_KEY_ALIAS, TV_KEY_PASSWORD.
+#
+# Un push che tocca questo file fa solo una build di verifica del ramo con lo stesso nome in
+# tabloza.live: controlla compilazione e firma, non pubblica niente.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tag della release (es. tv-v2.0.6)'
+        required: true
+      source_ref:
+        description: 'Branch, tag o commit di tabloza.live da compilare'
+        required: false
+        default: 'main'
+      release_notes:
+        description: 'Note di rilascio (facoltative)'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Prerelease'
+        type: boolean
+        default: false
+  push:
+    paths:
+      - '.github/workflows/onscreen-release.yml'
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_REPO: mccoy88f/tabloza.live
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Controlla tag e segreti
+        id: meta
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag_name }}
+          SOURCE_TOKEN: ${{ secrets.TABLOZA_SOURCE_TOKEN }}
+          TV_KEYSTORE_BASE64: ${{ secrets.TV_KEYSTORE_BASE64 }}
+          TV_KEYSTORE_PASSWORD: ${{ secrets.TV_KEYSTORE_PASSWORD }}
+          TV_KEY_ALIAS: ${{ secrets.TV_KEY_ALIAS }}
+          TV_KEY_PASSWORD: ${{ secrets.TV_KEY_PASSWORD }}
+        run: |
+          missing=0
+          for s in SOURCE_TOKEN TV_KEYSTORE_BASE64 TV_KEYSTORE_PASSWORD TV_KEY_ALIAS TV_KEY_PASSWORD; do
+            if [ -z "${!s}" ]; then echo "::error::Manca il segreto ${s/#SOURCE_TOKEN/TABLOZA_SOURCE_TOKEN}"; missing=1; fi
+          done
+          [ "$missing" = 0 ] || exit 1
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            [[ "$TAG" =~ ^tv-v[0-9]+(\.[0-9]+)*$ ]] || { echo "::error::Tag non valido: serve tv-vX.Y.Z"; exit 1; }
+            VERSION="${TAG#tv-v}"
+          else
+            VERSION="1.0.0-dev.$GITHUB_RUN_NUMBER"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "TV_VERSION_NAME=$VERSION" >> "$GITHUB_ENV"
+          # Le release compilate in tabloza.live erano arrivate a versionCode 42: qui il contatore
+          # delle run riparte da 1, e Android rifiuta un aggiornamento con un versionCode più basso.
+          echo "TV_VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+
+      - name: Checkout tabloza.live
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref || github.ref_name }}
+          token: ${{ secrets.TABLOZA_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare Android SDK
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-37" "build-tools;36.0.0" > /dev/null || echo "::warning::piattaforma non preinstallata, la scarica AGP"
+
+      - name: Build release APKs
+        working-directory: tools/tv-android
+        env:
+          TV_KEYSTORE_BASE64: ${{ secrets.TV_KEYSTORE_BASE64 }}
+          TV_KEYSTORE_PASSWORD: ${{ secrets.TV_KEYSTORE_PASSWORD }}
+          TV_KEY_ALIAS: ${{ secrets.TV_KEY_ALIAS }}
+          TV_KEY_PASSWORD: ${{ secrets.TV_KEY_PASSWORD }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          export TV_KEYSTORE_FILE="$RUNNER_TEMP/tv-release.jks"
+          trap 'rm -f "$TV_KEYSTORE_FILE"' EXIT
+          echo "$TV_KEYSTORE_BASE64" | base64 -d > "$TV_KEYSTORE_FILE"
+          chmod +x gradlew
+          ./gradlew --no-daemon --quiet assembleRelease
+          mkdir -p dist
+          for abi in armeabi-v7a arm64-v8a x86_64; do
+            cp "app/build/outputs/apk/release/app-${abi}-release.apk" "dist/tabloza-onscreen-${VERSION}-${abi}.apk"
+          done
+          ls -lh dist
+
+      - name: Stessa firma della release pubblicata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          digest() { "$APKSIGNER" verify --print-certs "$1" | grep -m1 -oiE 'SHA-256 digest: [0-9a-f]{64}'; }
+          PREV=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '[.[] | select((.draft or .prerelease | not) and (.tag_name | test("^tv-v[0-9]")))][0].tag_name // ""')
+          NEW=$(digest tools/tv-android/dist/*-armeabi-v7a.apk)
+          echo "Nuova: $NEW"
+          if [ -z "$PREV" ]; then echo "::warning::Nessuna release precedente con cui confrontare la firma"; exit 0; fi
+          gh release download "$PREV" --repo "$GITHUB_REPOSITORY" --pattern '*-armeabi-v7a.apk' --dir "$RUNNER_TEMP/prev"
+          OLD=$(digest "$RUNNER_TEMP"/prev/*.apk)
+          echo "$PREV: $OLD"
+          [ "$NEW" = "$OLD" ] || { echo "::error::Firma diversa da $PREV: le TV rifiuterebbero l'aggiornamento"; exit 1; }
+
+      # Ogni release ha un suo commit (file versions/{app}.txt): vedi companion-release.yml.
+      - name: Commit di release
+        id: relcommit
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag_name }}
+        run: |
+          FILE=versions/onscreen.txt
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG già presente: resta dov'è"; echo "sha=" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          OLD=$(gh api "repos/$GITHUB_REPOSITORY/contents/$FILE" --jq .sha 2>/dev/null || true)
+          CONTENT=$(printf '%s\n' "$TAG" | base64 -w0)
+          ARGS=(-X PUT "repos/$GITHUB_REPOSITORY/contents/$FILE" -f message="onscreen $TAG" -f content="$CONTENT")
+          [ -n "$OLD" ] && ARGS+=(-f sha="$OLD")
+          SHA=$(gh api "${ARGS[@]}" --jq .commit.sha)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag_name }}
+          target_commitish: ${{ steps.relcommit.outputs.sha }}
+          # «Latest» deve restare Companion (le versioni già installate cercano su /releases/latest).
+          make_latest: false
+          name: Tabloza onScreen ${{ steps.meta.outputs.version }}
+          prerelease: ${{ inputs.prerelease }}
+          fail_on_unmatched_files: true
+          files: tools/tv-android/dist/*.apk
+          body: |
+            ${{ inputs.release_notes }}
+
+            ### Tabloza onScreen ${{ steps.meta.outputs.version }}
+
+            App Android per **TV, TV box e tablet**: inserisci il PIN della serata e lo schermo diventa lo Schermo Serata, seguendo in automatico i Flow.
+
+            📺 **TV e TV box**: si usa col telecomando (tastierino del PIN, OK per l'audio, INDIETRO per cambiare serata).
+            📱 **Tablet Android**: si installa e si usa allo stesso modo, a tocco, in orizzontale o in verticale (tocca lo schermo per Impostazioni e Cambia PIN).
+            Riproduce anche i brani salvati solo sul PC con Tabloza Companion («Condividi in rete locale»).
+
+            #### Quale APK scaricare
+            - **armeabi-v7a**: quasi tutti i TV box e le smart TV Android (scelta consigliata)
+            - **arm64-v8a**: tablet Android e dispositivi a 64 bit recenti (es. NVIDIA Shield)
+            - **x86_64**: emulatori / mini PC Intel
+
+            Installazione: scarica l'APK sul dispositivo (es. con l'app «Downloader») e consenti l'installazione da origini sconosciute.
+
+  # Restano le ultime 3 versioni di onScreen.
+  cleanup:
+    needs: build
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/releases-cleanup.yml
+    with:
+      app: onscreen
