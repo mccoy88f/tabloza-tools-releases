@@ -29,6 +29,10 @@ on:
         description: 'Prerelease'
         type: boolean
         default: false
+      nuova_chiave:
+        description: 'Cambio di chiave di firma voluto: salta il confronto con la release precedente (le TV vanno reinstallate a mano)'
+        type: boolean
+        default: false
   push:
     paths:
       - '.github/workflows/onscreen-release.yml'
@@ -127,7 +131,13 @@ jobs:
           gh release download "$PREV" --repo "$GITHUB_REPOSITORY" --pattern '*-armeabi-v7a.apk' --dir "$RUNNER_TEMP/prev"
           OLD=$(digest "$RUNNER_TEMP"/prev/*.apk)
           echo "$PREV: $OLD"
-          [ "$NEW" = "$OLD" ] || { echo "::error::Firma diversa da $PREV: le TV rifiuterebbero l'aggiornamento"; exit 1; }
+          if [ "$NEW" != "$OLD" ]; then
+            if [ "${{ inputs.nuova_chiave }}" = "true" ]; then
+              echo "::warning::Firma diversa da $PREV, accettata (nuova_chiave): le TV con $PREV vanno reinstallate a mano"
+            else
+              echo "::error::Firma diversa da $PREV: le TV rifiuterebbero l'aggiornamento"; exit 1
+            fi
+          fi
 
       # Ogni release ha un suo commit (file versions/{app}.txt): vedi companion-release.yml.
       - name: Commit di release
