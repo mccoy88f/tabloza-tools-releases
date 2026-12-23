@@ -8,8 +8,8 @@ name: Release Tabloza onScreen (Android)
 # Segreti della firma, gli stessi di sempre (con un'altra chiave le TV rifiutano l'aggiornamento):
 # TV_KEYSTORE_BASE64, TV_KEYSTORE_PASSWORD, TV_KEY_ALIAS, TV_KEY_PASSWORD.
 #
-# Un push che tocca questo file fa solo una build di verifica del ramo con lo stesso nome in
-# tabloza.live: controlla compilazione e firma, non pubblica niente.
+# Si avvia solo a mano. Per una build di verifica senza pubblicare si usa tv-android.yml in
+# tabloza.live, senza tag.
 
 on:
   workflow_dispatch:
@@ -33,9 +33,6 @@ on:
         description: 'Cambio di chiave di firma voluto: salta il confronto con la release precedente (le TV vanno reinstallate a mano)'
         type: boolean
         default: false
-  push:
-    paths:
-      - '.github/workflows/onscreen-release.yml'
 
 permissions:
   contents: write
