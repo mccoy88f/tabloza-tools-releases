@@ -1,1 +1,1 @@
-companion-android-v3.10.1-beta.5
+companion-android-v3.10.2-beta.6
