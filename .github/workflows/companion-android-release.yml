@@ -1,33 +1,36 @@
-name: Release Companion per Android (beta)
+name: Compila Companion per Android
 
+# Parte da companion-release.yml, che crea la release `v…` comune a tutte le piattaforme: qui si
+# compila l'APK e si aggiunge a quella release. A mano serve per una prova di compilazione (senza
+# «Pubblica» non lascia file) o per ricaricare l'APK in una release che c'è già.
+#
 # Come companion-release.yml: gira in questo repo pubblico (minuti di GitHub Actions gratuiti) ma
 # compila il codice del monorepo privato mccoy88f/tabloza.live, scaricato con TABLOZA_SOURCE_TOKEN
 # (sola lettura). I log qui sono pubblici: checkout con persist-credentials: false, `quiet` toglie
 # le righe di codice dagli errori e Gradle è in modalità silenziosa.
 #
-# Firma: COMPANION_ANDROID_KEYSTORE_BASE64, la stessa per beta e versioni definitive. Con un'altra
-# Android rifiuta l'aggiornamento: l'impronta attesa è in SIGNER.
-#
-# Si avvia solo a mano. Senza «Pubblica» compila soltanto e non lascia file.
+# Firma: COMPANION_ANDROID_KEYSTORE_BASE64. Con un'altra Android rifiuta l'aggiornamento: l'impronta
+# attesa è in SIGNER.
 
 on:
+  workflow_call:
+    inputs:
+      tag_name: { type: string, required: true }
+      source_ref: { type: string, default: main }
+      publish: { type: boolean, default: true }
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag della release (es. companion-android-v3.10.0-beta.4)'
+        description: 'Versione (es. v4.0.0); per pubblicare la release deve esserci già'
         required: true
       source_ref:
         description: 'Branch, tag o commit di tabloza.live da compilare'
         required: false
         default: 'main'
-      release_notes:
-        description: 'Note di rilascio (vuoto = tools/companion-android/NOVITA.md)'
-        required: false
-        default: ''
       publish:
-        description: 'Pubblica la release (spento = solo prova di compilazione)'
+        description: "Aggiungi l'APK alla release (spento = solo prova di compilazione)"
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
@@ -47,7 +50,6 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Controlla tag e segreti
-        id: meta
         shell: bash
         env:
           TAG: ${{ inputs.tag_name }}
@@ -55,18 +57,14 @@ jobs:
           SOURCE_TOKEN: ${{ secrets.TABLOZA_SOURCE_TOKEN }}
           KEYSTORE: ${{ secrets.COMPANION_ANDROID_KEYSTORE_BASE64 }}
         run: |
-          [[ "$TAG" =~ ^companion-android-v([0-9]+\.[0-9]+\.[0-9]+)-beta\.([1-9][0-9]?)$ ]] || { echo "::error::Tag non valido: serve companion-android-vX.Y.Z-beta.N"; exit 1; }
-          VERSION="${BASH_REMATCH[1]}-beta.${BASH_REMATCH[2]}"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "title=Tabloza Companion per Android ${BASH_REMATCH[1]} beta ${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
-          echo "COMPANION_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "COMPANION_BUILD=${BASH_REMATCH[2]}" >> "$GITHUB_ENV"
+          [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "::error::Tag non valido: serve vX.Y.Z"; exit 1; }
+          echo "COMPANION_VERSION=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
           [ -n "$SOURCE_TOKEN" ] || { echo "::error::Manca il segreto TABLOZA_SOURCE_TOKEN"; exit 1; }
           if [ -n "$KEYSTORE" ]; then
             printf '%s' "$KEYSTORE" | base64 -di > "$RUNNER_TEMP/chiave.jks"
             FOUND=$(keytool -list -v -keystore "$RUNNER_TEMP/chiave.jks" -storepass android 2>/dev/null | sed -n 's/.*SHA256: //p' | tr -d ':' | tr 'A-F' 'a-f' || true)
             rm -f "$RUNNER_TEMP/chiave.jks"
-            [ "$FOUND" = "$SIGNER" ] || { echo "::error::COMPANION_ANDROID_KEYSTORE_BASE64 non contiene la chiave delle beta"; exit 1; }
+            [ "$FOUND" = "$SIGNER" ] || { echo "::error::COMPANION_ANDROID_KEYSTORE_BASE64 non contiene la chiave di Companion"; exit 1; }
           else
             if [ "$PUBLISH" = true ]; then echo "::error::Manca il segreto COMPANION_ANDROID_KEYSTORE_BASE64"; exit 1; fi
             echo "::warning::Manca COMPANION_ANDROID_KEYSTORE_BASE64: prova con una chiave usa e getta"
@@ -185,13 +183,18 @@ jobs:
         env:
           KEYSTORE: ${{ secrets.COMPANION_ANDROID_KEYSTORE_BASE64 }}
         run: |
-          # La chiave delle beta è quella «di debug» (app/build.gradle.kts). La cartella va detta a Gradle:
-          # sui runner la cercherebbe in XDG_CONFIG_HOME e, non trovandola, ne creerebbe una nuova.
+          # Con la chiave esce l'app vera (app/build.gradle.kts); senza, quella di prova «….beta».
           export ANDROID_USER_HOME="$RUNNER_TEMP/android"
-          KS="$ANDROID_USER_HOME/debug.keystore"
-          mkdir -p "$ANDROID_USER_HOME"; rm -f "$KS"
+          KS="$RUNNER_TEMP/companion.jks"
+          mkdir -p "$ANDROID_USER_HOME"
           trap 'rm -f "$KS"' EXIT
-          if [ -n "$KEYSTORE" ]; then printf '%s' "$KEYSTORE" | base64 -di > "$KS"; fi
+          if [ -n "$KEYSTORE" ]; then
+            printf '%s' "$KEYSTORE" | base64 -di > "$KS"
+            export COMPANION_KEYSTORE_FILE="$KS" COMPANION_KEYSTORE_PASSWORD=android COMPANION_KEY_PASSWORD=android
+            COMPANION_KEY_ALIAS=$(keytool -list -keystore "$KS" -storepass android 2>/dev/null | sed -n 's/^\([^,]*\),.*PrivateKeyEntry.*/\1/p' | head -1)
+            [ -n "$COMPANION_KEY_ALIAS" ] || { echo "::error::Nessuna chiave privata nel keystore"; exit 1; }
+            export COMPANION_KEY_ALIAS
+          fi
           unset KEYSTORE
           chmod +x gradlew
           ./gradlew --no-daemon --quiet testDebugUnitTest assembleRelease
@@ -213,63 +216,20 @@ jobs:
           BADGING="$("$BT/aapt2" dump badging "$APK")"
           head -1 <<< "$BADGING"
           grep -q "versionName='$COMPANION_VERSION'" <<< "$BADGING" || { echo "::error::Versione diversa dal tag"; exit 1; }
+          if [ "$PUBLISH" = true ]; then
+            grep -q "package: name='app.mccoy88f.tablozacompanion' " <<< "$BADGING" || { echo "::error::È l'app di prova, non quella vera"; exit 1; }
+          fi
           CERTS="$("$BT/apksigner" verify --print-certs "$APK")"
           if ! grep -qi "SHA-256 digest: $SIGNER" <<< "$CERTS"; then
-            if [ "$PUBLISH" = true ]; then echo "::error::Firma diversa dalle beta già installate: Android rifiuterebbe l'aggiornamento"; exit 1; fi
-            echo "::warning::Firma diversa dalle beta già installate"
+            if [ "$PUBLISH" = true ]; then echo "::error::Firma diversa dalle versioni già installate: Android rifiuterebbe l'aggiornamento"; exit 1; fi
+            echo "::warning::Firma diversa dalle versioni già installate"
           fi
 
-      - name: Note di rilascio
-        if: inputs.publish
-        shell: bash
-        env:
-          NOTES: ${{ inputs.release_notes }}
-        run: |
-          {
-            if [ -n "$NOTES" ]; then printf '%s\n' "$NOTES"; else cat tools/companion-android/NOVITA.md; fi
-            cat <<'TESTO'
-
-          ### Tabloza Companion per Android (beta)
-
-          Per telefoni e tablet a **64 bit** con **Android 10 o successivo**. Scarica l'APK sul dispositivo e consenti l'installazione da origini sconosciute. Si installa sopra la beta precedente.
-
-          È una versione di prova: usala prima fuori da una serata vera.
-
-          #### Sorgenti di FFmpeg e LAME (LGPL)
-          L'app include FFmpeg con LAME, senza modifiche, come programmi separati. `ffmpeg-android-source-*`, `lame-android-source-*` e `ffmpeg-android-build.sh` sono i sorgenti e i comandi con cui sono stati compilati.
-          TESTO
-          } > "$RUNNER_TEMP/note.md"
-
-      # Ogni release ha un suo commit (file versions/{app}.txt): vedi companion-release.yml.
-      - name: Commit di release
-        id: relcommit
+      - name: Aggiungi l'APK alla release
         if: inputs.publish
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag_name }}
-        run: |
-          FILE=versions/companion-android.txt
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
-            echo "Tag $TAG già presente: resta dov'è"; echo "sha=" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          OLD=$(gh api "repos/$GITHUB_REPOSITORY/contents/$FILE" --jq .sha 2>/dev/null || true)
-          CONTENT=$(printf '%s\n' "$TAG" | base64 -w0)
-          ARGS=(-X PUT "repos/$GITHUB_REPOSITORY/contents/$FILE" -f message="companion-android $TAG" -f content="$CONTENT")
-          [ -n "$OLD" ] && ARGS+=(-f sha="$OLD")
-          SHA=$(gh api "${ARGS[@]}" --jq .commit.sha)
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-
-      - name: Create or update GitHub Release
-        if: inputs.publish
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag_name }}
-          target_commitish: ${{ steps.relcommit.outputs.sha }}
-          name: ${{ steps.meta.outputs.title }}
-          body_path: ${{ runner.temp }}/note.md
-          # Sempre pre-release e mai «Latest»: sito e Companion per PC non devono vederla.
-          prerelease: true
-          make_latest: false
-          fail_on_unmatched_files: true
-          files: tools/companion-android/dist/*
+        run: gh release upload "$TAG" tools/companion-android/dist/* --clobber

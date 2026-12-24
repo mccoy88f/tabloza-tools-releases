@@ -1,4 +1,4 @@
-name: Release Companion Desktop
+name: Release Companion (Windows, macOS, Linux, Android)
 
 # Gira in questo repo pubblico (minuti di GitHub Actions gratuiti) ma compila il codice del monorepo
 # privato mccoy88f/tabloza.live, scaricato con il segreto TABLOZA_SOURCE_TOKEN: token fine-grained
@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag della release (es. v3.8.1)'
+        description: 'Tag della release (es. v4.0.0)'
         required: true
       source_ref:
         description: 'Branch, tag o commit di tabloza.live da compilare'
@@ -27,7 +27,7 @@ on:
         required: false
         default: ''
       release_notes:
-        description: 'Note di rilascio (facoltative)'
+        description: 'Note di rilascio (vuoto = tools/companion-desktop/NOVITA.md)'
         required: false
         default: ''
       draft:
@@ -46,8 +46,9 @@ env:
   SOURCE_REPO: mccoy88f/tabloza.live
 
 jobs:
-  # La release si crea una volta sola, prima delle build: ogni build ci carica poi il suo
-  # pacchetto direttamente (niente artifact intermedi).
+  # La release si crea una volta sola, in bozza, prima delle build: ogni build ci carica il suo
+  # pacchetto (niente artifact intermedi). Si pubblica alla fine, con tutte le piattaforme: sito e
+  # Companion installati non vedono mai una versione a cui manca un pacchetto.
   prepare:
     name: Create GitHub Release
     runs-on: ubuntu-latest
@@ -61,7 +62,8 @@ jobs:
           TAG: ${{ inputs.tag_name }}
           TITLE: ${{ inputs.release_title }}
         run: |
-          [ -n "$TITLE" ] || TITLE="Tabloza Companion Desktop ${TAG}"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Tag non valido: serve vX.Y.Z"; exit 1; }
+          [ -n "$TITLE" ] || TITLE="Tabloza Companion ${TAG}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "title=$TITLE" >> "$GITHUB_OUTPUT"
 
@@ -72,6 +74,35 @@ jobs:
         run: |
           if [ -z "$GH_TOKEN" ]; then echo "::error::Manca il segreto TABLOZA_SOURCE_TOKEN"; exit 1; fi
           gh api "repos/$SOURCE_REPO" --jq .full_name >/dev/null || { echo "::error::TABLOZA_SOURCE_TOKEN non legge $SOURCE_REPO"; exit 1; }
+
+      - name: Note di rilascio
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.TABLOZA_SOURCE_TOKEN }}
+          REF: ${{ inputs.source_ref || 'main' }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          NOTES: ${{ inputs.release_notes }}
+        run: |
+          {
+            if [ -n "$NOTES" ]; then printf '%s\n' "$NOTES"
+            else gh api -X GET "repos/$SOURCE_REPO/contents/tools/companion-desktop/NOVITA.md" -f ref="$REF" -H 'Accept: application/vnd.github.raw'; fi
+            # Sito e app mostrano solo ciò che sta sopra questo titolo (releaseChangelog).
+            printf '\n### Tabloza Companion (%s)\n' "$TAG"
+            cat <<'TESTO'
+
+          App per l'animatore: catalogo brani sul dispositivo, schermo e pannello evento, server locale e sync col sito.
+          Tutti i pacchetti includono `yt-dlp` e `ffmpeg` preconfigurati.
+
+          #### Download disponibili:
+          - 🪟 **Windows**: `.exe` (Installer NSIS per Windows a 64-bit)
+          - 🍏 **macOS**: `.dmg` (Apple Silicon & Intel)
+          - 🐧 **Linux**: `.AppImage` (eseguibile standalone per Linux a 64-bit)
+          - 🤖 **Android**: `.apk` (telefoni e tablet a 64 bit, Android 10 o successivo; va consentita l'installazione da origini sconosciute)
+
+          #### Sorgenti di FFmpeg (GPL) e, su Android, FFmpeg e LAME (LGPL)
+          Sono inclusi senza modifiche come programmi separati. I file `ffmpeg-source-*`, `ffmpeg-build-scripts-*`, `FFMPEG-SOURCES-*.txt`, `ffmpeg-android-*` e `lame-android-source-*` di questa release sono i sorgenti corrispondenti, per piattaforma.
+          TESTO
+          } > "$RUNNER_TEMP/note.md"
 
       # Ogni release ha un suo commit (file versions/{app}.txt): il tag punta lì, così l'elenco su
       # GitHub è in ordine di pubblicazione. Con tutti i tag sullo stesso commit GitHub li ordinava
@@ -94,29 +125,21 @@ jobs:
           SHA=$(gh api "${ARGS[@]}" --jq .commit.sha)
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
-      - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          target_commitish: ${{ steps.relcommit.outputs.sha }}
-          name: ${{ steps.meta.outputs.title }}
-          draft: ${{ inputs.draft }}
-          prerelease: ${{ inputs.prerelease }}
-          body: |
-            ${{ inputs.release_notes }}
-
-            ### Tabloza Companion Desktop (${{ steps.meta.outputs.tag }})
-
-            App desktop per l'animatore: catalogo brani sul PC, schermo e pannello evento, server locale e sync col sito.
-            Tutti i pacchetti includono `yt-dlp` e `ffmpeg` preconfigurati.
-
-            #### Download disponibili:
-            - 🪟 **Windows**: `.exe` (Installer NSIS per Windows a 64-bit)
-            - 🍏 **macOS**: `.dmg` (Apple Silicon & Intel)
-            - 🐧 **Linux**: `.AppImage` (eseguibile standalone per Linux a 64-bit)
-
-            #### Sorgenti di FFmpeg (GPL)
-            FFmpeg è incluso senza modifiche come programma separato. I file `ffmpeg-source-*`, `ffmpeg-build-scripts-*` e `FFMPEG-SOURCES-*.txt` di questa release sono i suoi sorgenti corrispondenti, per piattaforma.
+      - name: Crea la release in bozza
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          SHA: ${{ steps.relcommit.outputs.sha }}
+        run: |
+          # Se c'è già (azione rilanciata) si aggiornano titolo e note; se è pubblicata resta pubblicata.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/note.md"
+          else
+            gh release create "$TAG" --draft --title "$TITLE" --notes-file "$RUNNER_TEMP/note.md" ${SHA:+--target "$SHA"}
+          fi
 
   build:
     name: Build (${{ matrix.platform }})
@@ -278,18 +301,47 @@ jobs:
           node scripts/ffmpeg-sources.mjs --platform=${{ matrix.platform }}
 
       - name: Upload package to the GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          files: |
-            ${{ matrix.artifact_pattern }}
-            tools/companion-desktop/dist/ffmpeg-sources/*
-          fail_on_unmatched_files: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh release upload "$TAG" ${{ matrix.artifact_pattern }} tools/companion-desktop/dist/ffmpeg-sources/* --clobber
 
-  # Restano le ultime 3 versioni di Companion (dopo che tutte le build hanno caricato il pacchetto).
-  cleanup:
-    needs: build
+  android:
+    name: Android
+    needs: prepare
+    uses: ./.github/workflows/companion-android-release.yml
+    with:
+      tag_name: ${{ needs.prepare.outputs.tag }}
+      source_ref: ${{ inputs.source_ref || 'main' }}
+      publish: true
+    secrets: inherit
+
+  publish:
+    name: Pubblica
+    needs: [prepare, build, android]
     if: ${{ !inputs.draft }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Controlla i pacchetti e pubblica
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          for ext in exe dmg AppImage apk; do
+            grep -q "\.$ext$" <<< "$ASSETS" || { echo "::error::Manca il pacchetto .$ext"; exit 1; }
+          done
+          if [ "$PRERELEASE" = true ]; then gh release edit "$TAG" --draft=false --prerelease
+          else gh release edit "$TAG" --draft=false --latest; fi
+
+  # Restano le ultime 3 versioni di Companion (dopo la pubblicazione di quella nuova).
+  cleanup:
+    needs: publish
     uses: ./.github/workflows/releases-cleanup.yml
     with:
       app: companion
