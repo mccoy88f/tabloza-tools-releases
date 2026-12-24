@@ -300,6 +300,24 @@ jobs:
           cd tools/companion-desktop
           node scripts/ffmpeg-sources.mjs --platform=${{ matrix.platform }}
 
+      # Magazzino di ffmpeg (release fissa media-tools-ffmpeg, pre-release che le app ignorano): le build
+      # prendono ffmpeg e sorgenti da lì. Se questa ha dovuto prenderli a monte (prima volta, o file
+      # cancellato dal magazzino per aggiornare ffmpeg), li deposita per le prossime.
+      - name: Deposita ffmpeg nel magazzino
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          DIR=tools/companion-desktop/resources/media-tools/store-upload
+          if [ ! -d "$DIR" ] || [ -z "$(ls -A "$DIR")" ]; then echo "ffmpeg preso dal magazzino: niente da depositare"; exit 0; fi
+          STORE=media-tools-ffmpeg
+          gh release view "$STORE" >/dev/null 2>&1 \
+            || gh release create "$STORE" --prerelease --latest=false --title "Magazzino ffmpeg di Companion" \
+                 --notes "ffmpeg già pronto (e i suoi sorgenti) per le release di Tabloza Companion, per piattaforma. Per aggiornare ffmpeg cancella i file della piattaforma: la release successiva li riprende a monte e li rimette qui." \
+            || gh release view "$STORE" >/dev/null  # creata nel frattempo da un'altra piattaforma
+          gh release upload "$STORE" "$DIR"/* --clobber
+
       - name: Upload package to the GitHub Release
         shell: bash
         env:
